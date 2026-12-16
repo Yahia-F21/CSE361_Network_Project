@@ -1,0 +1,2 @@
+protocol,status,timestamp_utc,requested_tasks,completed_tasks,unique_results_counted,registered_worker_count,total_completion_time_s,reassigned_task_count,duplicate_results_dropped,invalid_packets_dropped,packets_sent,packets_received,worker_idle_time_ms
+FleetGuard-RJDAP v1,PASS,2026-11-15T17:32:11+00:00,1000,1000,1000,4,1.6457,0,0,0,2001,1020,Phase 2 metric - not measured in prototype

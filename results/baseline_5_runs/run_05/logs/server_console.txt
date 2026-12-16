@@ -1,0 +1,27 @@
+FleetGuard command hub on UDP 127.0.0.1:56310; waiting for 4 workers
+Completed 100/1000 tasks
+Completed 200/1000 tasks
+Completed 300/1000 tasks
+Completed 400/1000 tasks
+Completed 500/1000 tasks
+Completed 600/1000 tasks
+Completed 700/1000 tasks
+Completed 800/1000 tasks
+Completed 900/1000 tasks
+Completed 1000/1000 tasks
+{
+  "protocol": "FleetGuard-RJDAP v1",
+  "status": "PASS",
+  "timestamp_utc": "2026-11-15T17:32:16+00:00",
+  "requested_tasks": 1000,
+  "completed_tasks": 1000,
+  "unique_results_counted": 1000,
+  "registered_worker_count": 4,
+  "total_completion_time_s": 1.04,
+  "reassigned_task_count": 0,
+  "duplicate_results_dropped": 0,
+  "invalid_packets_dropped": 0,
+  "packets_sent": 2001,
+  "packets_received": 1009,
+  "worker_idle_time_ms": "Phase 2 metric - not measured in prototype"
+}

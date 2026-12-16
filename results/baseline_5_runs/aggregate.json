@@ -1,0 +1,9 @@
+{
+  "runs": 5,
+  "tasks_per_run": 1000,
+  "total_time_min_s": 1.021,
+  "total_time_median_s": 1.141,
+  "total_time_max_s": 1.6457,
+  "all_runs_passed": true,
+  "note": "No netem applied; local UDP baseline only."
+}

@@ -1,0 +1,46 @@
+FIVE-MINUTE DEMO OUTLINE - PROJECT 2 / MILESTONE 1
+==================================================
+Personalize the wording and show YOUR OWN actual terminal recording.
+Record the screen with OBS, Zoom, Teams, PowerPoint, or another tool.
+
+00:00 - 00:35  INTRODUCTION
+Introduce your group members, Project 2 (RJDAP), and the FleetGuard-RJDAP
+version 1 proposal. Explain: the Command Hub sends a computation job over
+UDP to a worker and collects the result.
+
+00:35 - 01:15  ARCHITECTURE
+Open Mini_RFC_Sections_1_to_3.pdf. Point to the client/server flow:
+WORKER_JOIN -> TASK_DISPATCH -> TASK_RESULT -> ACK_RESULT.
+Mention four active workers and 1,000 tasks in the baseline.
+
+01:15 - 02:00  HEADER EXPLANATION
+Show the 16-byte header table: magic, version, message type,
+Task_ID, Worker_ID, Attempt_Num, CRC32 payload checksum.
+Show the 28-byte hex example and explain the 512-byte datagram cap.
+Explain both original features: Ready Credit + Result ReceiptTag.
+
+02:00 - 03:20  RUN THE PROTOTYPE
+In a terminal from the project directory, type:
+  python tests/test_protocol.py -v
+  python tests/run_baseline.py --runs 1 --tasks 1000
+Explain that the script creates one server and four worker processes.
+Show the PASS result: 1,000/1,000, 4 registered workers, 0 duplicate
+computations. Use your actual observed numbers; do not invent results.
+
+03:20 - 04:15  LOGGING / PROOF
+Open results/.../run_01/logs/server.jsonl and point to
+WORKER_JOIN, TASK_DISPATCH, TASK_RESULT, and ACK_RESULT send/receive records.
+Open metrics/tasks.csv and metrics/summary.json.
+If using Wireshark, show real captured UDP packets (not reconstructed logs).
+
+04:15 - 05:00  SCOPE / CONCLUSION
+Explain which features are ready in Milestone 1 and which are planned
+for Phase 2: fragmentation, netem failure scenarios, pcap evidence,
+worker-crash tests, and more advanced metrics. Mention why the result
+ledger prevents counting the same task twice.
+
+After recording:
+1. Upload video to your chosen hosting site.
+2. Change sharing so ANYONE WITH THE LINK CAN VIEW.
+3. Open the link in an incognito window to verify visibility.
+4. Paste ONLY the video URL into the required line in README.txt.
