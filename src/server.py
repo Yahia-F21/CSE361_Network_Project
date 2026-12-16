@@ -4,15 +4,16 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import socket
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from protocol import (MsgType, Packet, ProtocolError, decode_packet, encode_packet,
                       expected_result, pack_ack, pack_task, unpack_credit)
 from log_utils import EventLogger
+from netlog import Impairment, UdpEndpoint
 
 
 @dataclass
@@ -25,7 +26,8 @@ class WorkerInfo:
 class Dispatcher:
     def __init__(self, host: str, port: int, total_tasks: int, output: Path,
                  min_workers: int, reassign_timeout: float, worker_timeout: float,
-                 startup_timeout: float):
+                 startup_timeout: float, finish_grace: float = 0.6,
+                 impairment: Optional[Impairment] = None):
         self.host, self.port = host, port
         self.total_tasks = total_tasks
         self.output = output
@@ -33,6 +35,8 @@ class Dispatcher:
         self.reassign_timeout = reassign_timeout
         self.worker_timeout = worker_timeout
         self.startup_timeout = startup_timeout
+        self.finish_grace = max(0.0, finish_grace)
+        self.impairment = impairment
         (output / "logs").mkdir(parents=True, exist_ok=True)
         (output / "metrics").mkdir(parents=True, exist_ok=True)
         self.logger = EventLogger(output / "logs" / "server.jsonl", "server")
@@ -45,17 +49,18 @@ class Dispatcher:
         self.round_robin_index = 0
         self.reassigned_task_count = 0
         self.duplicate_results_dropped = 0
+        self.late_reacks_sent = 0
         self.invalid_packets_dropped = 0
         self.packets_sent = 0
         self.packets_received = 0
         self.started_at = 0.0
+        self._in_finish_grace = False
 
-    def send(self, sock: socket.socket, message_type: MsgType, task_id: int,
+    def send(self, endpoint: UdpEndpoint, message_type: MsgType, task_id: int,
              worker_id: int, attempt: int, payload: bytes, destination, note=""):
         data = encode_packet(message_type, task_id, worker_id, attempt, payload)
-        sock.sendto(data, destination)
         packet = decode_packet(data)
-        self.logger.packet("send", packet, destination, len(data), note)
+        endpoint.send(data, destination, packet=packet, note=note)
         self.packets_sent += 1
 
     def eligible_workers(self, now):
@@ -97,11 +102,11 @@ class Dispatcher:
                   payload, worker.address, note="new" if attempt == 1 else "reassigned")
         self.logger.log("dispatch", task_id=task_id, worker_id=worker_id, attempt=attempt)
 
-    def receive(self, sock):
-        try:
-            data, addr = sock.recvfrom(2048)
-        except socket.timeout:
+    def receive(self, endpoint: UdpEndpoint):
+        item = endpoint.recv(timeout=0.01)
+        if item is None:
             return
+        data, addr = item
         now = time.monotonic()
         try:
             packet = decode_packet(data)
@@ -109,7 +114,7 @@ class Dispatcher:
             self.invalid_packets_dropped += 1
             self.logger.log("invalid_packet", address=f"{addr[0]}:{addr[1]}", reason=str(exc))
             return
-        self.logger.packet("receive", packet, addr, len(data))
+        endpoint.log_receive(packet, addr, len(data), now=now)
         self.packets_received += 1
         worker_id = packet.worker_id
         if not 1 <= worker_id <= 65535:
@@ -143,9 +148,13 @@ class Dispatcher:
         # Re-acknowledge a retried result, but never count the result a second time.
         if task_id in self.completed:
             self.duplicate_results_dropped += 1
-            self.logger.log("duplicate_result_dropped", task_id=task_id, worker_id=worker_id)
-            self.send(sock, MsgType.ACK_RESULT, task_id, worker_id, packet.attempt,
-                      pack_ack(task_id, packet.payload), addr, note="repeated ACK")
+            if self._in_finish_grace:
+                self.late_reacks_sent += 1
+            self.logger.log("duplicate_result_dropped", task_id=task_id, worker_id=worker_id,
+                            in_finish_grace=self._in_finish_grace)
+            self.send(endpoint, MsgType.ACK_RESULT, task_id, worker_id, packet.attempt,
+                      pack_ack(task_id, packet.payload), addr,
+                      note="late_reack" if self._in_finish_grace else "repeated ACK")
             return
         if not self.active or self.active["task_id"] != task_id:
             self.logger.log("ignored_result", task_id=task_id, reason="not current task")
@@ -162,7 +171,7 @@ class Dispatcher:
         })
         self.logger.log("task_completed", task_id=task_id, worker_id=worker_id,
                         elapsed_ms=elapsed_ms, attempt=packet.attempt)
-        self.send(sock, MsgType.ACK_RESULT, task_id, worker_id, packet.attempt,
+        self.send(endpoint, MsgType.ACK_RESULT, task_id, worker_id, packet.attempt,
                   pack_ack(task_id, packet.payload), addr)
         self.active = None
         self.next_task_id += 1
@@ -189,6 +198,7 @@ class Dispatcher:
             "total_completion_time_s": round(duration_seconds, 4),
             "reassigned_task_count": self.reassigned_task_count,
             "duplicate_results_dropped": self.duplicate_results_dropped,
+            "late_reacks_sent": self.late_reacks_sent,
             "invalid_packets_dropped": self.invalid_packets_dropped,
             "packets_sent": self.packets_sent,
             "packets_received": self.packets_received,
@@ -201,49 +211,65 @@ class Dispatcher:
             writer.writerow(summary)
         return summary
 
-    def run(self) -> int:
-        print(f"FleetGuard command hub on UDP {self.host}:{self.port}; waiting for {self.min_workers} workers", flush=True)
-        start = time.monotonic()
-        self.started_at = start
-        failure = ""
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.bind((self.host, self.port))
-            sock.settimeout(0.01)
-            while len(self.completed) < self.total_tasks:
-                self.receive(sock)
-                now = time.monotonic()
-                if len(self.seen_worker_ids) < self.min_workers:
-                    if now - start > self.startup_timeout:
-                        failure = "Not enough workers joined before startup deadline"
-                        break
-                    continue
-                if now - start > self.startup_timeout + max(30, self.total_tasks * 0.1):
-                    failure = "Baseline run exceeded task processing deadline"
-                    break
-                if self.active is None:
-                    worker_id = self.select_worker(now)
-                    if worker_id is not None:
-                        self.dispatch(sock, self.next_task_id, worker_id, 1, now, None)
-                elif now - self.active["last_send_monotonic"] >= self.reassign_timeout:
-                    worker_id = self.select_worker(now, exclude=self.active["current_worker"])
-                    if worker_id is not None:
-                        attempt = self.active["attempt"] + 1
-                        self.reassigned_task_count += 1
-                        self.dispatch(sock, self.active["task_id"], worker_id, attempt,
-                                      now, self.active)
-            duration = time.monotonic() - start
-            if len(self.completed) == self.total_tasks:
-                # Allow pending duplicate results to receive their ACK after final completion.
-                grace_end = time.monotonic() + 0.25
-                while time.monotonic() < grace_end:
-                    self.receive(sock)
-        passed = len(self.completed) == self.total_tasks and len(self.seen_worker_ids) >= self.min_workers
+    # --- Yahia core (server side): late re-ACK loop in finish ---
+
+    def finish(self, endpoint: UdpEndpoint, duration: float, passed: bool, failure: str) -> dict:
+        """Keep answering late/retransmitted TASK_RESULT packets before closing the hub."""
+        if len(self.completed) == self.total_tasks and self.finish_grace > 0.0:
+            self._in_finish_grace = True
+            self.logger.log("late_reack_loop_start", grace_s=self.finish_grace)
+            grace_end = time.monotonic() + self.finish_grace
+            while time.monotonic() < grace_end:
+                self.receive(endpoint)
+                endpoint.flush()
+            self._in_finish_grace = False
+            self.logger.log("late_reack_loop_end", late_reacks_sent=self.late_reacks_sent)
+
+        # Ensure any delayed outbound ACKs still queued in UdpEndpoint leave before close.
+        endpoint.drain_outbound(max_wait=max(0.5, self.finish_grace))
         summary = self.write_results(duration, passed)
         self.logger.log("run_end", **summary)
         self.logger.close()
         print(json.dumps(summary, indent=2), flush=True)
         if failure:
             print("ERROR:", failure, flush=True)
+        return summary
+
+    def run(self) -> int:
+        print(f"FleetGuard command hub on UDP {self.host}:{self.port}; waiting for {self.min_workers} workers", flush=True)
+        start = time.monotonic()
+        self.started_at = start
+        failure = ""
+        with UdpEndpoint((self.host, self.port), event_logger=self.logger,
+                         impairment=self.impairment) as endpoint:
+            while len(self.completed) < self.total_tasks:
+                self.receive(endpoint)
+                if len(self.completed) >= self.total_tasks:
+                    break
+                now = time.monotonic()
+                endpoint.flush(now)
+                if len(self.seen_worker_ids) < self.min_workers:
+                    if now - start > self.startup_timeout:
+                        failure = "Not enough workers joined before startup deadline"
+                        break
+                    continue
+                if now - start > self.startup_timeout + max(30, self.total_tasks * 0.25):
+                    failure = "Baseline run exceeded task processing deadline"
+                    break
+                if self.active is None:
+                    worker_id = self.select_worker(now)
+                    if worker_id is not None:
+                        self.dispatch(endpoint, self.next_task_id, worker_id, 1, now, None)
+                elif now - self.active["last_send_monotonic"] >= self.reassign_timeout:
+                    worker_id = self.select_worker(now, exclude=self.active["current_worker"])
+                    if worker_id is not None:
+                        attempt = self.active["attempt"] + 1
+                        self.reassigned_task_count += 1
+                        self.dispatch(endpoint, self.active["task_id"], worker_id, attempt,
+                                      now, self.active)
+            duration = time.monotonic() - start
+            passed = len(self.completed) == self.total_tasks and len(self.seen_worker_ids) >= self.min_workers
+            self.finish(endpoint, duration, passed, failure)
         return 0 if passed else 2
 
 
@@ -257,12 +283,24 @@ def main():
     parser.add_argument("--reassign-timeout", type=float, default=0.5)
     parser.add_argument("--worker-timeout", type=float, default=2.0)
     parser.add_argument("--startup-timeout", type=float, default=15)
+    parser.add_argument("--finish-grace", type=float, default=0.6)
+    parser.add_argument("--loss", type=float, default=0.0)
+    parser.add_argument("--delay-ms", type=float, default=0.0)
+    parser.add_argument("--jitter-ms", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
     if not 1 <= args.tasks <= 1000000:
         parser.error("Tasks must be from 1 to 1,000,000")
+    impairment = (
+        Impairment(loss_rate=args.loss, delay_ms=args.delay_ms, jitter_ms=args.jitter_ms, seed=args.seed)
+        if (args.loss > 0.0 or args.delay_ms > 0.0 or args.jitter_ms > 0.0)
+        else None
+    )
     return Dispatcher(args.host, args.port, args.tasks, args.output,
                       args.min_workers, args.reassign_timeout,
-                      args.worker_timeout, args.startup_timeout).run()
+                      args.worker_timeout, args.startup_timeout,
+                      finish_grace=args.finish_grace,
+                      impairment=impairment).run()
 
 
 if __name__ == "__main__":
