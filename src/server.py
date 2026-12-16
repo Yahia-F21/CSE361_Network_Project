@@ -5,7 +5,8 @@ import argparse
 import csv
 import json
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -15,12 +16,52 @@ from protocol import (MsgType, Packet, ProtocolError, decode_packet, encode_pack
 from log_utils import EventLogger
 from netlog import Impairment, UdpEndpoint
 
+RESEND_ROOM = 0.4        # the worker resends an unacknowledged result after 0.4 s
+LEASE_MIN_MARGIN = 0.05  # absorbs timer granularity when the measured deviation is near 0
+LEASE_MAX = 2.0
+MAX_JOBS_IN_FLIGHT = 1   # sequential dispatch, as in Phase 1
+
 
 @dataclass
 class WorkerInfo:
     address: tuple[str, int]
     last_seen: float
     credit: int
+    on_probation: bool = False  # a lease expired; no jobs until we hear from it again
+    dead: bool = False          # silent for worker_timeout seconds
+    turnaround: float | None = None  # smoothed dispatch -> result time, seconds
+    deviation: float = 0.0
+
+    # --- Youssef core: adaptive lease timeout ---
+
+    def add_sample(self, seconds: float) -> None:
+        """Feed one measured dispatch -> result time (network time + job time)."""
+        if self.turnaround is None:
+            self.turnaround = seconds
+            self.deviation = seconds / 2
+        else:
+            self.deviation = 0.75 * self.deviation + 0.25 * abs(self.turnaround - seconds)
+            self.turnaround = 0.875 * self.turnaround + 0.125 * seconds
+
+    def lease_timeout(self, initial: float) -> float:
+        """Seconds this worker may hold a job: network + job time + room for one resend."""
+        if self.turnaround is None:
+            return initial
+        margin = max(LEASE_MIN_MARGIN, 4 * self.deviation)
+        return min(LEASE_MAX, self.turnaround + margin + RESEND_ROOM)
+
+
+@dataclass
+class Job:
+    """One unfinished job. It is either leased to worker_id or waiting in put_back_queue."""
+    task_id: int
+    first_sent: float
+    worker_id: int = 0
+    attempt: int = 0
+    lease_until: float = 0.0
+    leased: bool = False
+    reassignments: int = 0
+    sent_at: dict[int, float] = field(default_factory=dict)  # attempt -> dispatch time
 
 
 class Dispatcher:
@@ -44,10 +85,13 @@ class Dispatcher:
         self.seen_worker_ids: set[int] = set()
         self.completed: dict[int, bytes] = {}
         self.task_rows: list[dict] = []
-        self.active: dict | None = None
+        self.jobs: dict[int, Job] = {}  # unfinished jobs that were sent at least once
+        self.put_back_queue: deque[int] = deque()  # task IDs waiting for another worker
         self.next_task_id = 1
         self.round_robin_index = 0
         self.reassigned_task_count = 0
+        self.lease_timeout_count = 0
+        self.workers_declared_dead = 0
         self.duplicate_results_dropped = 0
         self.late_reacks_sent = 0
         self.invalid_packets_dropped = 0
@@ -66,7 +110,8 @@ class Dispatcher:
     def eligible_workers(self, now):
         return [worker_id for worker_id in sorted(self.workers)
                 if self.workers[worker_id].credit > 0
-                and now - self.workers[worker_id].last_seen < self.worker_timeout]
+                and not self.workers[worker_id].on_probation
+                and not self.workers[worker_id].dead]
 
     def select_worker(self, now, exclude=None):
         ready = self.eligible_workers(now)
@@ -79,28 +124,76 @@ class Dispatcher:
         self.round_robin_index += 1
         return value
 
-    def dispatch(self, sock, task_id: int, worker_id: int, attempt: int, now: float,
-                 previous_active: dict | None):
-        payload = pack_task(task_id)
-        if previous_active is None:
-            self.active = {
-                "task_id": task_id,
-                "first_send_monotonic": now,
-                "current_worker": worker_id,
-                "last_send_monotonic": now,
-                "attempt": attempt,
-                "reassignments": 0,
-            }
-        else:
-            self.active = previous_active
-            self.active["current_worker"] = worker_id
-            self.active["last_send_monotonic"] = now
-            self.active["attempt"] = attempt
-            self.active["reassignments"] += 1
+    def dispatch(self, endpoint: UdpEndpoint, job: Job, worker_id: int, now: float):
+        """Send a job and start its lease."""
         worker = self.workers[worker_id]
-        self.send(sock, MsgType.TASK_DISPATCH, task_id, worker_id, attempt,
-                  payload, worker.address, note="new" if attempt == 1 else "reassigned")
-        self.logger.log("dispatch", task_id=task_id, worker_id=worker_id, attempt=attempt)
+        if job.attempt > 0 and worker_id != job.worker_id:
+            job.reassignments += 1
+            if job.reassignments == 1:  # the metric counts tasks, not packets
+                self.reassigned_task_count += 1
+        job.attempt += 1
+        job.worker_id = worker_id
+        job.sent_at[job.attempt] = now
+        lease = worker.lease_timeout(self.reassign_timeout)
+        job.lease_until = now + lease
+        job.leased = True
+        self.send(endpoint, MsgType.TASK_DISPATCH, job.task_id, worker_id, job.attempt,
+                  pack_task(job.task_id), worker.address,
+                  note="new" if job.attempt == 1 else "reassigned")
+        self.logger.log("dispatch", task_id=job.task_id, worker_id=worker_id,
+                        attempt=job.attempt, lease_ms=round(lease * 1000, 1))
+
+    def dispatch_next(self, endpoint: UdpEndpoint, now: float):
+        """Send one job if a slot and a worker are free. Jobs that were put back go first."""
+        if sum(job.leased for job in self.jobs.values()) >= MAX_JOBS_IN_FLIGHT:
+            return
+        if self.put_back_queue:
+            job = self.jobs[self.put_back_queue[0]]
+            worker_id = self.select_worker(now, exclude=job.worker_id)
+            if worker_id is not None:
+                self.put_back_queue.popleft()
+                self.dispatch(endpoint, job, worker_id, now)
+        elif self.next_task_id <= self.total_tasks:
+            worker_id = self.select_worker(now)
+            if worker_id is not None:
+                job = self.jobs[self.next_task_id] = Job(self.next_task_id, first_sent=now)
+                self.next_task_id += 1
+                self.dispatch(endpoint, job, worker_id, now)
+
+    # --- Youssef core: reassignment ---
+
+    def put_back(self, job: Job, reason: str):
+        """End a lease and queue the job for another worker."""
+        job.leased = False
+        self.put_back_queue.append(job.task_id)
+        self.logger.log("task_put_back", task_id=job.task_id, worker_id=job.worker_id,
+                        attempt=job.attempt, reason=reason)
+
+    def check_timers(self, now: float):
+        """Declare silent workers dead and take back every job whose lease is over."""
+        for worker_id, worker in self.workers.items():
+            if not worker.dead and now - worker.last_seen >= self.worker_timeout:
+                worker.dead = True
+                self.workers_declared_dead += 1
+                self.logger.log("worker_dead", worker_id=worker_id,
+                                silent_ms=round((now - worker.last_seen) * 1000, 1))
+        for job in self.jobs.values():
+            if not job.leased:
+                continue
+            if self.workers[job.worker_id].dead:
+                self.put_back(job, "worker_dead")
+            elif now >= job.lease_until:
+                self.lease_timeout_count += 1
+                self.workers[job.worker_id].on_probation = True
+                self.put_back(job, "lease_timeout")
+
+    def heard_from(self, worker_id: int, now: float):
+        """Any valid packet proves the worker is alive, so it may receive jobs again."""
+        worker = self.workers[worker_id]
+        worker.last_seen = now
+        if worker.on_probation or worker.dead:
+            self.logger.log("worker_back", worker_id=worker_id, was_dead=worker.dead)
+            worker.on_probation = worker.dead = False
 
     def receive(self, endpoint: UdpEndpoint):
         item = endpoint.recv(timeout=0.01)
@@ -128,7 +221,12 @@ class Dispatcher:
                 return
             # JOIN creates or refreshes registration; heartbeat only refreshes known IDs.
             if packet.message_type == MsgType.WORKER_JOIN or worker_id in self.workers:
-                self.workers[worker_id] = WorkerInfo(addr, now, credit)
+                known = self.workers.get(worker_id)
+                if known is None or known.address != addr:
+                    self.workers[worker_id] = WorkerInfo(addr, now, credit)
+                else:  # keep the lease estimate of a worker we already know
+                    known.credit = credit
+                    self.heard_from(worker_id, now)
                 self.seen_worker_ids.add(worker_id)
                 if packet.message_type == MsgType.WORKER_JOIN:
                     self.logger.log("worker_registered", worker_id=worker_id,
@@ -138,7 +236,7 @@ class Dispatcher:
         if not state or state.address != addr:
             self.logger.log("ignored_packet", reason="unregistered worker/address", worker_id=worker_id)
             return
-        state.last_seen = now
+        self.heard_from(worker_id, now)
         if packet.message_type != MsgType.TASK_RESULT:
             return
         task_id = packet.task_id
@@ -156,16 +254,23 @@ class Dispatcher:
                       pack_ack(task_id, packet.payload), addr,
                       note="late_reack" if self._in_finish_grace else "repeated ACK")
             return
-        if not self.active or self.active["task_id"] != task_id:
-            self.logger.log("ignored_result", task_id=task_id, reason="not current task")
+        # A late result is still welcome while its job waits for, or runs on, another worker.
+        job = self.jobs.pop(task_id, None)
+        if job is None:
+            self.logger.log("ignored_result", task_id=task_id, reason="task was never dispatched")
             return
+        if not job.leased:
+            self.put_back_queue.remove(task_id)
+        # Attempt_Num is echoed, so each result is timed against its own dispatch.
+        if packet.attempt in job.sent_at:
+            state.add_sample(now - job.sent_at[packet.attempt])
         self.completed[task_id] = packet.payload
-        elapsed_ms = round((now - self.active["first_send_monotonic"]) * 1000, 3)
+        elapsed_ms = round((now - job.first_sent) * 1000, 3)
         self.task_rows.append({
             "task_id": task_id,
             "accepted_worker_id": worker_id,
-            "attempts": self.active["attempt"],
-            "reassignments": self.active["reassignments"],
+            "attempts": job.attempt,
+            "reassignments": job.reassignments,
             "elapsed_ms": elapsed_ms,
             "result_value": 100 + (task_id - 1) * 64 + 17,
         })
@@ -173,8 +278,6 @@ class Dispatcher:
                         elapsed_ms=elapsed_ms, attempt=packet.attempt)
         self.send(endpoint, MsgType.ACK_RESULT, task_id, worker_id, packet.attempt,
                   pack_ack(task_id, packet.payload), addr)
-        self.active = None
-        self.next_task_id += 1
         if len(self.completed) % 100 == 0 or len(self.completed) == self.total_tasks:
             print(f"Completed {len(self.completed)}/{self.total_tasks} tasks", flush=True)
 
@@ -197,6 +300,8 @@ class Dispatcher:
             "registered_worker_count": len(self.seen_worker_ids),
             "total_completion_time_s": round(duration_seconds, 4),
             "reassigned_task_count": self.reassigned_task_count,
+            "lease_timeout_count": self.lease_timeout_count,
+            "workers_declared_dead": self.workers_declared_dead,
             "duplicate_results_dropped": self.duplicate_results_dropped,
             "late_reacks_sent": self.late_reacks_sent,
             "invalid_packets_dropped": self.invalid_packets_dropped,
@@ -256,17 +361,8 @@ class Dispatcher:
                 if now - start > self.startup_timeout + max(30, self.total_tasks * 0.25):
                     failure = "Baseline run exceeded task processing deadline"
                     break
-                if self.active is None:
-                    worker_id = self.select_worker(now)
-                    if worker_id is not None:
-                        self.dispatch(endpoint, self.next_task_id, worker_id, 1, now, None)
-                elif now - self.active["last_send_monotonic"] >= self.reassign_timeout:
-                    worker_id = self.select_worker(now, exclude=self.active["current_worker"])
-                    if worker_id is not None:
-                        attempt = self.active["attempt"] + 1
-                        self.reassigned_task_count += 1
-                        self.dispatch(endpoint, self.active["task_id"], worker_id, attempt,
-                                      now, self.active)
+                self.check_timers(now)
+                self.dispatch_next(endpoint, now)
             duration = time.monotonic() - start
             passed = len(self.completed) == self.total_tasks and len(self.seen_worker_ids) >= self.min_workers
             self.finish(endpoint, duration, passed, failure)
@@ -280,8 +376,10 @@ def main():
     parser.add_argument("--tasks", type=int, default=1000)
     parser.add_argument("--min-workers", type=int, default=4)
     parser.add_argument("--output", type=Path, default=Path("results/manual"))
-    parser.add_argument("--reassign-timeout", type=float, default=0.5)
-    parser.add_argument("--worker-timeout", type=float, default=2.0)
+    parser.add_argument("--reassign-timeout", type=float, default=0.5,
+                        help="Lease in seconds for a worker with no measurements yet")
+    parser.add_argument("--worker-timeout", type=float, default=1.0,
+                        help="Silence in seconds before a worker is declared dead")
     parser.add_argument("--startup-timeout", type=float, default=15)
     parser.add_argument("--finish-grace", type=float, default=0.6)
     parser.add_argument("--loss", type=float, default=0.0)

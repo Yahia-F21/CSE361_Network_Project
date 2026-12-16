@@ -99,7 +99,8 @@ The hash is a synthetic workload; it is NOT a cryptographic security tool.
 - Original feature #2: ReceiptTag in ACK_RESULT is CRC32(Task_ID || result).
 - Idempotence: workers cache results by Task_ID, dispatcher counts a
   task result once; duplicates trigger an ACK, not a second count.
-- Phase 1 static task reassignment timeout: 500 ms.
+- Task lease: 500 ms until the Hub has measured a worker, then adaptive
+  (see section 10). A worker silent for 1 second is declared dead.
 
 See docs/Mini_RFC_Sections_1_to_3.pdf for precise offsets and sample
 hexadecimal datagram.
@@ -158,6 +159,31 @@ Planned for Phase 2 / later grading:
 4. Record a 5-minute demonstration as outlined in DEMO_SCRIPT.txt.
 5. Upload the video and paste a working public viewing link above.
 6. Zip the project files and submit one copy per group to the LMS.
+
+10) PHASE 2: LEASE TIMEOUT, REASSIGNMENT AND WORKER CRASH TEST
+--------------------------------------------------------------
+Worker crash test (client 1 is killed after 300 results), with pcap:
+
+    sudo apt install tcpdump iproute2
+    sudo python3 run_experiments.py --netem real --scenarios crash --runs 5 --out results_real/raw
+
+Without root or pcap, on Windows or Linux:
+
+    python run_experiments.py --scenarios crash --runs 5
+
+Other scenarios: baseline, loss10, delayack, reorder. The last three need
+--netem real. The script adds and removes the tc rules on 'lo', and saves
+the exact commands in commands.txt in each run folder. If a run is
+interrupted hard, remove the rules with: sudo tc qdisc del dev lo root
+
+Where to look in a run folder:
+    logs/server.jsonl     events dispatch (with lease_ms), task_put_back
+                          (with reason), worker_dead, worker_back
+    metrics/tasks.csv     attempts and reassignments of each task
+    capture.pcap          UDP port 5000
+results_real/runs.csv has one row per run.
+
+Unit tests: python -m unittest discover -s tests
 
 Reference: CSE361 Project Description.pdf (Fall 2026), Project 2,
 Phase 1 requirements and originality guidance.
