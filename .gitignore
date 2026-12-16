@@ -1,0 +1,25 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments & IDE settings
+.venv/
+venv/
+.vscode/
+.idea/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Generated local / temporary test runs (keeps Phase 1 tracked results/baseline_5_runs/)
+results/manual/
+results/verify_*/
+results/baseline_2*/
+results/delayack_*/
+results/phase2_*/
+results_real/
+*.tmp
