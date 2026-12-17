@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import socket
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from protocol import (MsgType, ProtocolError, decode_packet, encode_packet,
@@ -20,6 +21,7 @@ class Worker:
         self.heartbeat_interval = heartbeat_interval
         self.retry_interval = retry_interval
         self.results = {}  # task_id -> cached result bytes (never recompute on repeats)
+        self.to_compute = OrderedDict()  # task_id -> (attempt, task payload), oldest first
         self.pending = {}  # task_id -> (attempt, most recent send time)
         self.acknowledged = set()
         self.executions = 0
@@ -55,22 +57,10 @@ class Worker:
         if packet.message_type == MsgType.TASK_DISPATCH:
             self.has_received_task = True
             if packet.task_id in self.results:
-                payload = self.results[packet.task_id]
                 self.logger.log("cached_result_used", task_id=packet.task_id)
-            else:
-                self.logger.log("compute_start", task_id=packet.task_id, attempt=packet.attempt)
-                try:
-                    payload = solve_task(packet.payload)
-                except ProtocolError as exc:
-                    self.logger.log("invalid_task", task_id=packet.task_id, reason=str(exc))
-                    return
-                self.results[packet.task_id] = payload
-                self.executions += 1
-                self.logger.log("compute_finished", task_id=packet.task_id, attempt=packet.attempt)
-            self.send(sock, MsgType.TASK_RESULT, packet.task_id, packet.attempt, payload,
-                      note="cached" if packet.task_id in self.acknowledged else "computed_or_reused")
-            if packet.task_id not in self.acknowledged:
-                self.pending[packet.task_id] = (packet.attempt, now)
+                self.send_result(sock, packet.task_id, packet.attempt, now)
+            else:  # a repeated dispatch only updates the attempt; the job is queued once
+                self.to_compute[packet.task_id] = (packet.attempt, packet.payload)
         elif packet.message_type == MsgType.ACK_RESULT:
             result = self.results.get(packet.task_id)
             if result is None:
@@ -87,16 +77,41 @@ class Worker:
             else:
                 self.logger.log("wrong_receipt_tag", task_id=packet.task_id)
 
+    def send_result(self, sock, task_id, attempt, now):
+        acknowledged = task_id in self.acknowledged
+        self.send(sock, MsgType.TASK_RESULT, task_id, attempt, self.results[task_id],
+                  note="cached" if acknowledged else "computed_or_reused")
+        if not acknowledged:
+            self.pending[task_id] = (attempt, now)
+
+    # --- Youssef core: one job per loop turn, so heartbeats continue between jobs ---
+
+    def compute_next(self, sock):
+        """Compute the oldest queued job and send its result."""
+        if not self.to_compute:
+            return
+        task_id, (attempt, payload) = self.to_compute.popitem(last=False)
+        self.logger.log("compute_start", task_id=task_id, attempt=attempt)
+        try:
+            self.results[task_id] = solve_task(payload)
+        except ProtocolError as exc:
+            self.logger.log("invalid_task", task_id=task_id, reason=str(exc))
+            return
+        self.executions += 1
+        self.logger.log("compute_finished", task_id=task_id, attempt=attempt)
+        self.send_result(sock, task_id, attempt, time.monotonic())
+
     def run(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind(("127.0.0.1", 0))
-            sock.settimeout(0.02)
             self.logger.log("worker_start", worker_id=self.worker_id, local_port=sock.getsockname()[1])
             self.send(sock, MsgType.WORKER_JOIN, payload=pack_credit(1))
             last_heartbeat = time.monotonic()
             last_join = last_heartbeat
             while True:
+                sock.settimeout(0.001 if self.to_compute else 0.02)
                 self.receive(sock)
+                self.compute_next(sock)
                 now = time.monotonic()
                 # UDP has no delivery guarantee: resend JOIN until dispatched work.
                 if not self.has_received_task and now - last_join >= 1.0:
