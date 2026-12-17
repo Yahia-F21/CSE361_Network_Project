@@ -16,7 +16,7 @@ from protocol import (MsgType, Packet, ProtocolError, decode_packet, encode_pack
 from log_utils import EventLogger
 from netlog import Impairment, UdpEndpoint
 
-RESEND_ROOM = 0.4        # the worker resends an unacknowledged result after 0.4 s
+RESEND_ROOM = 0.4        # time for a worker to resend a lost result (initial RTO 0.1 s, doubling)
 LEASE_MIN_MARGIN = 0.05  # absorbs timer granularity when the measured deviation is near 0
 LEASE_MAX = 2.0
 MAX_JOBS_IN_FLIGHT = 1   # sequential dispatch, as in Phase 1

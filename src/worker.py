@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import signal
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -78,6 +79,7 @@ class Worker:
 
         # Worker result cache and unacknowledged result tracking
         self.results: dict[int, bytes] = {}
+        self.to_compute: OrderedDict[int, tuple[int, bytes]] = OrderedDict()  # oldest job first
         self.pending: dict[int, PendingResult] = {}
         self.acknowledged: set[int] = set()
 
@@ -172,18 +174,28 @@ class Worker:
             self.wait_for_ack(task_id, packet.attempt, now)
             return
 
-        self.logger.log("compute_start", task_id=task_id, attempt=packet.attempt)
+        # A repeated dispatch only updates the attempt; the job is queued once.
+        self.to_compute[task_id] = (packet.attempt, packet.payload)
+
+    # --- Youssef core: one job per loop turn, so heartbeats continue between jobs ---
+
+    def compute_next(self, endpoint: UdpEndpoint) -> None:
+        """Compute the oldest queued job and send its result."""
+        if not self.to_compute:
+            return
+        task_id, (attempt, task_payload) = self.to_compute.popitem(last=False)
+        self.logger.log("compute_start", task_id=task_id, attempt=attempt)
         try:
-            payload = solve_task(packet.payload)
+            payload = solve_task(task_payload)
         except ProtocolError as exc:
             self.logger.log("invalid_task", task_id=task_id, reason=str(exc))
             return
         self.results[task_id] = payload
         self.executions += 1
-        self.logger.log("compute_finished", task_id=task_id, attempt=packet.attempt)
+        self.logger.log("compute_finished", task_id=task_id, attempt=attempt)
         send_now = time.monotonic()
-        self.send_result(endpoint, task_id, packet.attempt, payload, note="computed", now=send_now)
-        self.wait_for_ack(task_id, packet.attempt, send_now)
+        self.send_result(endpoint, task_id, attempt, payload, note="computed", now=send_now)
+        self.wait_for_ack(task_id, attempt, send_now)
 
     def on_ack(self, packet: Packet, now: float) -> None:
         result = self.results.get(packet.task_id)
@@ -260,7 +272,7 @@ class Worker:
         return sent_count
 
     def receive(self, endpoint: UdpEndpoint) -> None:
-        item = endpoint.recv(timeout=0.02)
+        item = endpoint.recv(timeout=0.001 if self.to_compute else 0.02)
         if item is None:
             return
         data, addr = item
@@ -295,6 +307,7 @@ class Worker:
             last_join = last_heartbeat
             while True:
                 self.receive(endpoint)
+                self.compute_next(endpoint)
                 now = time.monotonic()
                 endpoint.flush(now)
                 # UDP has no delivery guarantee: resend JOIN until dispatched work.
