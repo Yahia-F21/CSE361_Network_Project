@@ -1,23 +1,99 @@
-"""Cross-platform UDP endpoint and deterministic impairment emulator (Yahia's support module).
+"""Cross-platform UDP endpoint, deterministic impairment emulator, and CSV packet logger.
 
 Owns:
-- Impairment: deterministic seeded packet loss, delay, and jitter emulator.
-- UdpEndpoint: wraps a standard-library UDP socket with async delayed sending,
+- PacketLog (Ahmed Hashem): CSV datagram logger plugged into UdpEndpoint.
+- Impairment (Yahia): deterministic seeded packet loss, delay, and jitter emulator.
+- UdpEndpoint (Yahia): wraps a standard-library UDP socket with async delayed sending,
   impairment injection, optional packet-log hook, and Windows/Linux error handling.
-
-Note: PacketLog (CSV datagram logger) is owned by Ahmed Hashem and can be plugged
-into UdpEndpoint via the optional `packet_log` argument once merged.
 """
 from __future__ import annotations
 
+import csv
 import heapq
 import random
 import socket
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from log_utils import EventLogger
-from protocol import Packet
+from protocol import MsgType, Packet, ProtocolError, read_fragment
+
+
+class PacketLog:
+    """CSV datagram logger (one row per sent or received UDP datagram)."""
+
+    FIELDNAMES = [
+        "time",
+        "monotonic_s",
+        "direction",
+        "msg_type",
+        "task_id",
+        "worker_id",
+        "attempt",
+        "frag_index",
+        "frag_count",
+        "bytes",
+        "crc32",
+        "peer",
+        "note",
+    ]
+
+    def __init__(self, path: Path | str):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = path.open("w", encoding="utf-8", newline="", buffering=1)
+        self.writer = csv.writer(self.file)
+        self.writer.writerow(self.FIELDNAMES)
+        self.file.flush()
+
+    def write(
+        self,
+        direction: str,
+        packet: Packet,
+        addr: tuple[str, int],
+        bytes_count: int,
+        note: str = "",
+        now_monotonic: Optional[float] = None,
+    ) -> None:
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        if now_monotonic is not None:
+            mono = f"{now_monotonic:.6f}"
+        else:
+            mono = ""
+
+        frag_index: object = ""
+        frag_count: object = ""
+        if packet.message_type == MsgType.TASK_DISPATCH:
+            try:
+                index, count, _, _ = read_fragment(packet.payload)
+                frag_index = index
+                frag_count = count
+            except ProtocolError:
+                pass
+
+        peer = f"{addr[0]}:{addr[1]}"
+        crc_hex = f"0x{packet.checksum:08x}"
+        self.writer.writerow([
+            timestamp,
+            mono,
+            direction,
+            packet.message_type.name,
+            packet.task_id,
+            packet.worker_id,
+            packet.attempt,
+            frag_index,
+            frag_count,
+            bytes_count,
+            crc_hex,
+            peer,
+            note,
+        ])
+        self.file.flush()
+
+    def close(self) -> None:
+        self.file.close()
 
 
 class Impairment:

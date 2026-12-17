@@ -11,10 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from protocol import (MsgType, Packet, ProtocolError, decode_packet, encode_packet,
-                      expected_result, pack_ack, pack_task, unpack_credit)
+from protocol import (LARGE_TASK_SIZE, MsgType, Packet, ProtocolError, build_task_packets,
+                      decode_packet, encode_packet, expected_result, pack_ack, pack_task,
+                      unpack_credit)
 from log_utils import EventLogger
-from netlog import Impairment, UdpEndpoint
+from netlog import Impairment, PacketLog, UdpEndpoint
 
 RESEND_ROOM = 0.4        # time for a worker to resend a lost result (initial RTO 0.1 s, doubling)
 LEASE_MIN_MARGIN = 0.05  # absorbs timer granularity when the measured deviation is near 0
@@ -68,7 +69,8 @@ class Dispatcher:
     def __init__(self, host: str, port: int, total_tasks: int, output: Path,
                  min_workers: int, reassign_timeout: float, worker_timeout: float,
                  startup_timeout: float, finish_grace: float = 0.6,
-                 impairment: Optional[Impairment] = None):
+                 impairment: Optional[Impairment] = None,
+                 task_size: int = LARGE_TASK_SIZE):
         self.host, self.port = host, port
         self.total_tasks = total_tasks
         self.output = output
@@ -78,9 +80,11 @@ class Dispatcher:
         self.startup_timeout = startup_timeout
         self.finish_grace = max(0.0, finish_grace)
         self.impairment = impairment
+        self.task_size = task_size
         (output / "logs").mkdir(parents=True, exist_ok=True)
         (output / "metrics").mkdir(parents=True, exist_ok=True)
         self.logger = EventLogger(output / "logs" / "server.jsonl", "server")
+        self.packet_log = PacketLog(output / "logs" / "server_packets.csv")
         self.workers: dict[int, WorkerInfo] = {}
         self.seen_worker_ids: set[int] = set()
         self.completed: dict[int, bytes] = {}
@@ -137,11 +141,22 @@ class Dispatcher:
         lease = worker.lease_timeout(self.reassign_timeout)
         job.lease_until = now + lease
         job.leased = True
-        self.send(endpoint, MsgType.TASK_DISPATCH, job.task_id, worker_id, job.attempt,
-                  pack_task(job.task_id), worker.address,
-                  note="new" if job.attempt == 1 else "reassigned")
+        if job.attempt == 1:
+            base_note = "new"
+        else:
+            base_note = "reassigned"
+        job_bytes = pack_task(job.task_id, self.task_size)
+        datagrams = build_task_packets(job.task_id, worker_id, job.attempt, job_bytes)
+        frag_count = len(datagrams)
+        for frag_index in range(frag_count):
+            datagram = datagrams[frag_index]
+            packet = decode_packet(datagram)
+            frag_note = f"{base_note} frag {frag_index}/{frag_count}"
+            endpoint.send(datagram, worker.address, packet=packet, note=frag_note)
+            self.packets_sent += 1
         self.logger.log("dispatch", task_id=job.task_id, worker_id=worker_id,
-                        attempt=job.attempt, lease_ms=round(lease * 1000, 1))
+                        attempt=job.attempt, lease_ms=round(lease * 1000, 1),
+                        fragments=frag_count)
 
     def dispatch_next(self, endpoint: UdpEndpoint, now: float):
         """Send one job if a slot and a worker are free. Jobs that were put back go first."""
@@ -335,6 +350,7 @@ class Dispatcher:
         summary = self.write_results(duration, passed)
         self.logger.log("run_end", **summary)
         self.logger.close()
+        self.packet_log.close()
         print(json.dumps(summary, indent=2), flush=True)
         if failure:
             print("ERROR:", failure, flush=True)
@@ -346,6 +362,7 @@ class Dispatcher:
         self.started_at = start
         failure = ""
         with UdpEndpoint((self.host, self.port), event_logger=self.logger,
+                         packet_log=self.packet_log,
                          impairment=self.impairment) as endpoint:
             while len(self.completed) < self.total_tasks:
                 self.receive(endpoint)
@@ -386,6 +403,7 @@ def main():
     parser.add_argument("--delay-ms", type=float, default=0.0)
     parser.add_argument("--jitter-ms", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--task-size", type=int, default=LARGE_TASK_SIZE)
     args = parser.parse_args()
     if not 1 <= args.tasks <= 1000000:
         parser.error("Tasks must be from 1 to 1,000,000")
@@ -398,7 +416,8 @@ def main():
                       args.min_workers, args.reassign_timeout,
                       args.worker_timeout, args.startup_timeout,
                       finish_grace=args.finish_grace,
-                      impairment=impairment).run()
+                      impairment=impairment,
+                      task_size=args.task_size).run()
 
 
 if __name__ == "__main__":

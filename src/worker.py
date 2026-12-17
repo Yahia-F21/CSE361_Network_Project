@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Optional
 
 from log_utils import EventLogger
-from netlog import Impairment, UdpEndpoint
+from netlog import Impairment, PacketLog, UdpEndpoint
 from protocol import (
     MsgType,
     Packet,
     ProtocolError,
+    Reassembler,
     decode_packet,
     encode_packet,
     pack_credit,
@@ -64,6 +65,8 @@ class Worker:
         self.worker_id = worker_id
         self.server_address = server_address
         self.logger = EventLogger(log_file, f"worker_{worker_id}")
+        self.packet_log = PacketLog(Path(log_file).parent / f"w{worker_id}_packets.csv")
+        self.reassembler = Reassembler()
         self.heartbeat_interval = heartbeat_interval
         self.initial_rto = initial_rto
         self.min_rto = min_rto
@@ -291,7 +294,21 @@ class Worker:
             self.logger.log("ignored_packet", reason="packet assigned to other worker")
             return
         if packet.message_type == MsgType.TASK_DISPATCH:
-            self.on_task(endpoint, packet, now)
+            try:
+                full_job = self.reassembler.add(packet, now)
+            except ProtocolError as exc:
+                self.logger.log("invalid_fragment", task_id=packet.task_id, reason=str(exc))
+                return
+            if full_job is not None:
+                full_packet = Packet(
+                    packet.message_type,
+                    packet.task_id,
+                    packet.worker_id,
+                    packet.attempt,
+                    full_job,
+                    packet.checksum,
+                )
+                self.on_task(endpoint, full_packet, now)
         elif packet.message_type == MsgType.ACK_RESULT:
             self.on_ack(packet, now)
 
@@ -299,6 +316,7 @@ class Worker:
         with UdpEndpoint(
             ("127.0.0.1", 0),
             event_logger=self.logger,
+            packet_log=self.packet_log,
             impairment=self.impairment,
         ) as endpoint:
             self.logger.log("worker_start", worker_id=self.worker_id, local_port=endpoint.local_addr[1])
@@ -318,6 +336,7 @@ class Worker:
                     self.send(endpoint, MsgType.HEARTBEAT, payload=pack_credit(1))
                     last_heartbeat = now
                 self.resend_unacked(endpoint, now)
+                self.reassembler.expire(now)
 
 
 def _install_sigterm_handler() -> None:
@@ -373,8 +392,12 @@ def main() -> int:
             abandoned_acks=worker.abandoned_acks,
             packets_sent=worker.sent_packets,
             packets_received=worker.received_packets,
+            fragments_out_of_order=worker.reassembler.out_of_order,
+            duplicate_fragments=worker.reassembler.duplicates,
+            expired_fragments=worker.reassembler.expired,
         )
         worker.logger.close()
+        worker.packet_log.close()
     return 0
 
 

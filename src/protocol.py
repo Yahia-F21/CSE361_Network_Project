@@ -17,6 +17,7 @@ HEADER_FORMAT = "!2sBBIHHI"  # magic, version, type, task_id, worker_id, attempt
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 MAX_PAYLOAD_SIZE = MAX_DATAGRAM_SIZE - HEADER_SIZE
 TASK_FORMAT = "!III"  # start (inclusive), end (exclusive), hash target
+LARGE_TASK_SIZE = 1203
 RESULT_FORMAT = "!BI"  # found (0/1), matching value (uint32)
 CREDIT_FORMAT = "!B"  # free worker slots; phase 1 values 0 or 1
 ACK_FORMAT = "!I"  # result receipt tag
@@ -96,14 +97,25 @@ def task_values(task_id: int) -> tuple[int, int, int]:
     return start, end, target
 
 
-def pack_task(task_id: int) -> bytes:
-    return struct.pack(TASK_FORMAT, *task_values(task_id))
+def pack_task(task_id: int, payload_size: int = 12) -> bytes:
+    core = struct.pack(TASK_FORMAT, *task_values(task_id))
+    if payload_size < len(core):
+        raise ValueError("payload_size must be at least 12")
+    if payload_size == len(core):
+        return core
+    pad_len = payload_size - len(core)
+    pattern = struct.pack("!I", task_id)
+    padding = bytearray()
+    while len(padding) < pad_len:
+        padding.extend(pattern)
+    return core + bytes(padding[:pad_len])
 
 
 def solve_task(payload: bytes) -> bytes:
-    if len(payload) != struct.calcsize(TASK_FORMAT):
+    task_size = struct.calcsize(TASK_FORMAT)
+    if len(payload) < task_size:
         raise ProtocolError("Incorrect task payload size")
-    start, end, target = struct.unpack(TASK_FORMAT, payload)
+    start, end, target = struct.unpack(TASK_FORMAT, payload[:task_size])
     if end < start or end - start > 100000:
         raise ProtocolError("Invalid task range")
     for candidate in range(start, end):
@@ -145,3 +157,127 @@ def unpack_ack(payload: bytes) -> int:
     if len(payload) != struct.calcsize(ACK_FORMAT):
         raise ProtocolError("Incorrect ACK payload size")
     return struct.unpack(ACK_FORMAT, payload)[0]
+
+
+# --- Phase 2: try_decode and task fragmentation / reassembly ---
+
+FRAG_FORMAT = "!BBH"  # frag_index (1 B), frag_count (1 B), total_job_len (2 B)
+FRAG_HEADER_SIZE = struct.calcsize(FRAG_FORMAT)  # 4 bytes
+FRAG_DATA_MAX = MAX_DATAGRAM_SIZE - HEADER_SIZE - FRAG_HEADER_SIZE  # 492 bytes
+
+
+def try_decode(data: bytes) -> Packet | None:
+    """Decode a datagram and return None instead of raising on invalid packets."""
+    try:
+        return decode_packet(data)
+    except ProtocolError:
+        return None
+
+
+def build_task_packets(task_id: int, worker_id: int, attempt: int, job: bytes) -> list[bytes]:
+    """Split a job payload into UDP packets <= 512 bytes with fragment headers."""
+    if not isinstance(job, bytes):
+        raise ProtocolError("Job payload must be bytes")
+    if len(job) > 0xFFFF:
+        raise ProtocolError("Job payload exceeds 65535 bytes")
+
+    chunks = []
+    if len(job) == 0:
+        chunks.append(b"")
+    else:
+        offset = 0
+        while offset < len(job):
+            chunks.append(job[offset:offset + FRAG_DATA_MAX])
+            offset += FRAG_DATA_MAX
+
+    count = len(chunks)
+    if count > 255:
+        raise ProtocolError("Job too large")
+
+    packets = []
+    total_len = len(job)
+    for index in range(count):
+        frag_header = struct.pack(FRAG_FORMAT, index, count, total_len)
+        frag_payload = frag_header + chunks[index]
+        datagram = encode_packet(MsgType.TASK_DISPATCH, task_id, worker_id, attempt, frag_payload)
+        packets.append(datagram)
+    return packets
+
+
+def read_fragment(payload: bytes) -> tuple[int, int, int, bytes]:
+    """Unpack fragment header (index, count, total_len) and return fragment data."""
+    if len(payload) < FRAG_HEADER_SIZE:
+        raise ProtocolError("Fragment payload too short")
+    index, count, total_len = struct.unpack(FRAG_FORMAT, payload[:FRAG_HEADER_SIZE])
+    if count == 0 or index >= count:
+        raise ProtocolError("Invalid fragment index or count")
+    return index, count, total_len, payload[FRAG_HEADER_SIZE:]
+
+
+class Reassembler:
+    """Rebuilds fragmented TASK_DISPATCH jobs and tracks out-of-order/duplicate fragments."""
+
+    def __init__(self, timeout: float = 2.0):
+        self.timeout = timeout
+        self.jobs: dict[int, dict] = {}
+        self.out_of_order = 0
+        self.duplicates = 0
+        self.expired = 0
+
+    def add(self, packet: Packet, now: float) -> bytes | None:
+        """Add one fragment; returns full job bytes once all fragments arrive, else None."""
+        index, count, total_len, data = read_fragment(packet.payload)
+        task_id = packet.task_id
+
+        state = self.jobs.get(task_id)
+        if state is not None:
+            if packet.attempt < state["attempt"]:
+                return None  # Ignore stale attempt
+            if packet.attempt > state["attempt"]:
+                state = None  # Newer attempt resets partial reassembly
+            elif count != state["count"] or total_len != state["total_len"]:
+                raise ProtocolError("Inconsistent fragment header")
+
+        if state is None:
+            state = {
+                "count": count,
+                "total_len": total_len,
+                "attempt": packet.attempt,
+                "first_seen": now,
+                "next_expected": 0,
+                "parts": {},
+            }
+            self.jobs[task_id] = state
+
+        if index in state["parts"]:
+            self.duplicates += 1
+            return None
+
+        if index != state["next_expected"]:
+            self.out_of_order += 1
+
+        state["parts"][index] = data
+        while state["next_expected"] in state["parts"]:
+            state["next_expected"] += 1
+
+        if len(state["parts"]) == state["count"]:
+            result = bytearray()
+            for i in range(state["count"]):
+                result.extend(state["parts"][i])
+            del self.jobs[task_id]
+            if len(result) != state["total_len"]:
+                raise ProtocolError("Reassembled length mismatch")
+            return bytes(result)
+
+        return None
+
+    def expire(self, now: float) -> int:
+        """Drop incomplete jobs older than self.timeout and return how many expired."""
+        expired_ids = []
+        for task_id, state in self.jobs.items():
+            if now - state["first_seen"] >= self.timeout:
+                expired_ids.append(task_id)
+        for task_id in expired_ids:
+            del self.jobs[task_id]
+            self.expired += 1
+        return len(expired_ids)
